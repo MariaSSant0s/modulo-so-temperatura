@@ -1,7 +1,14 @@
-/*]
- * temp_sensor.c - Versao inicial (Frente 1) do modulo de sensor virtual de temperatura.
- * Como ainda nao ha um sensor fisico conectado, os valores ficam guardados em variaveis
- * dentro do kernel e podem ser vistos/alterados pelo arquivo virtual /proc/temp_sensor.
+/*
+ * temp_sensor.c - Driver de sensor virtual de temperatura
+ * interfaces:
+ *  	/proc/temp_sersor
+ * 		/dev/temp_sensor
+ * configuração de limites, consulta de temperatura, estatisticas, e iotcl
+ * 
+ * EQUIPE:
+ * 		Evellyn Cipriano
+ * 		Maria Eduarda Santos
+ * 		Leonardo Furlan Berton
  */
 
 /* Cabecalhos do kernel (nao usamos stdio.h porque este codigo roda dentro do nucleo) */
@@ -13,8 +20,28 @@
 #include <linux/string.h>    /* Funcoes de string do kernel, como strcmp() */
 #include <linux/uaccess.h>   /* copy_from_user() para copiar dados do espaco de usuario para o kernel */
 
+#include <linux/fs.h>		/* funcoes para manipular arquivos no kernel */
+#include <linux/cdev.h>		/* funcoes para registrar dispositivos de caracteres no kernel*/
+#include <linux/device.h>	/* criar classes de dispositivos e registrar */
+#include <linux/err.h>		/* tratar erros de ponteiros*/
+#include <linux/ioctl.h>
+#include <linux/mutex.h>
+#include <linux/compat.h>
+
+//comandos ioctl
+#include "temp_sensor_ioctl.h"
+
+
 #define PROC_NAME "temp_sensor"  /* Nome do arquivo que vai aparecer em /proc/temp_sensor */
+#define DEVICE_NAME "temp_sensor" /* Nomeando dispositivo que será disponibilizado em /dev/*/
+#define CLASS_NAME "temp_sensor" /* Nomeando a classe que o dispositivo pertence*/
 #define PROC_BUF_MAX 128         /* Tamanho maximo do buffer usado para ler comandos enviados pelo usuario */
+#define DEV_BUF_MAX 128
+#define READ_BUF_MAX 32
+
+#define SENSOR_TEMP_MIN (-50)
+#define SENSOR_TEMP_MAX 150
+
 
 /* Metadados do modulo exigidos/usados pelo kernel */
 MODULE_LICENSE("GPL");
@@ -33,6 +60,132 @@ static unsigned long proc_reads = 0;    /* Quantas vezes /proc/temp_sensor foi l
 static unsigned long proc_writes = 0;   /* Quantas vezes /proc/temp_sensor recebeu escrita valida */
 static unsigned long alert_count = 0;   /* Contador de alertas (preparado para etapas seguintes) */
 
+//estatisticas do uso do dispositivo
+static unsigned long dev_opens = 0;
+static unsigned long dev_releases = 0;
+static unsigned long dev_reads = 0; 
+static unsigned long dev_writes = 0; 
+static unsigned long dev_ioctls = 0; 
+
+static dev_t sensor_dev;  /* armazena o numero de identificação do dispositivo no kernel*/
+static struct cdev sensor_cdev; /* representa o dispositivo de caractere*/
+static struct class *sensor_class; /* ponteiro para classe do dispositivo*/
+static struct device *sensor_device; /* ponteiro para representacao do dispositivo*/
+
+//mutex pra proteger o estado do sensor
+static DEFINE_MUTEX(sensor_lock);
+
+
+/*
+	altera o limite min do sensor
+		garantir que o min seja menor que o max
+*/
+static int temp_set_min(int novo){
+	int resul = 0;
+
+	if(novo < SENSOR_TEMP_MIN || novo > SENSOR_TEMP_MAX){
+		return -ERANGE;
+	}
+
+	//regiao critica inicio
+	mutex_lock(&sensor_lock);
+
+	if(novo >= max_temp_c){
+		resul = -EINVAL;
+	}else{
+		min_temp_c = novo;
+		pr_info("TEMP_SENSOR: novo min %d\n", min_temp_c);
+	}
+
+	//fim regiao critica
+	mutex_unlock(&sensor_lock);
+	return resul;
+}
+/*alterar limite maximo*/
+static int temp_set_max(int novo){
+	int resul = 0;
+
+	if(novo < SENSOR_TEMP_MIN || novo > SENSOR_TEMP_MAX){
+		return -ERANGE;
+	}
+
+	//regiao critica inicio
+	mutex_lock(&sensor_lock);
+
+	if(novo <= min_temp_c){
+		resul = -EINVAL;
+	}else{
+		max_temp_c = novo;
+		pr_info("TEMP_SENSOR: novo max %d\n", max_temp_c);
+	}
+
+	//fim regiao critica
+	mutex_unlock(&sensor_lock);
+	return resul;
+}
+
+/* IOCTL - zerar estatisticas do sensor
+	não altera a temperatura, nem limites
+*/
+static void temp_reset_stats(void){
+	//inicio da regiao critica
+	mutex_lock(&sensor_lock);
+	//zerar os contadores proc
+	proc_reads = 0;
+	proc_writes = 0;
+	//sensor
+	alert_count = 0;
+
+	//zerar estatisticas do dispositivo
+	dev_opens = 0;
+	dev_releases = 0;
+	dev_reads = 0;
+	dev_writes = 0;
+	dev_ioctls = 0;
+
+	//fim da regiao critica
+	mutex_unlock(&sensor_lock);
+
+}
+
+/* interpreta comando
+ex.:	min 4   ou max 55
+
+*/
+static int temp_command(char *kbuf){
+	char *cmd, *cvalor;
+	int valor, resul;
+
+	//remove espaços do inicio e fim
+	kbuf = strim(kbuf);
+	//pega primiera palavra
+	cmd = strsep(&kbuf, " \t");
+
+	//verifica se tem argumento
+	if(!cmd || !kbuf){
+		return -EINVAL;
+	}
+	//remove espaços do arg
+	cvalor = strim(kbuf);
+	//converte o arg para inteiro
+	resul = kstrtoint(cvalor,10,&valor);
+
+	if(resul < 0){
+		return resul;
+	}
+	//identifica comando
+	if(strcmp(cmd, "min") == 0){
+		return temp_set_min(valor);
+	}else if(strcmp(cmd, "max") == 0){
+		return temp_set_max(valor);
+	}
+
+	//comando desconhecido
+	return -EINVAL;
+
+}
+
+
 /*
  * temp_proc_show:
  * Chamada quando alguem le /proc/temp_sensor (ex.: "cat /proc/temp_sensor").
@@ -40,6 +193,8 @@ static unsigned long alert_count = 0;   /* Contador de alertas (preparado para e
  */
 static int temp_proc_show(struct seq_file *m, void *v)
 {
+	//regiao critica
+	mutex_lock(&sensor_lock);
 	proc_reads++;
 	seq_printf(m, "temperatura_atual_c: %d\n", current_temp_c);
 	seq_printf(m, "limite_min_c: %d\n", min_temp_c);
@@ -47,6 +202,14 @@ static int temp_proc_show(struct seq_file *m, void *v)
 	seq_printf(m, "leituras_proc: %lu\n", proc_reads);
 	seq_printf(m, "escritas_proc: %lu\n", proc_writes);
 	seq_printf(m, "total_alertas: %lu\n", alert_count);
+	seq_printf(m, "abertura_dev: %lu\n", dev_opens);
+	seq_printf(m, "liberacoes_dev: %lu\n", dev_releases);
+	seq_printf(m, "leituras_dev: %lu\n", dev_reads);
+	seq_printf(m, "escritas_dev: %lu\n", dev_writes);
+	seq_printf(m, "consultas_ioctl: %lu\n", dev_ioctls);
+	
+	//fim sessao critica
+	mutex_unlock(&sensor_lock);
 	return 0; /* 0 indica que deu tudo certo */
 }
 
@@ -72,25 +235,44 @@ static ssize_t temp_proc_write(struct file *file, const char __user *ubuf,
 			       size_t count, loff_t *ppos)
 {
 	char kbuf[PROC_BUF_MAX]; /* Buffer na memoria do kernel */
-	char cmd[32];            /* Palavra do comando ("min" ou "max") */
-	int val = 0;             /* Valor numerico passado junto ao comando */
 
-	/* Evita entrada vazia ou maior que o buffer (deixando espaco para '\0') */
-	if (count == 0 || count >= PROC_BUF_MAX)
+	int resul;
+
+	if(count == 0 || count >= sizeof(kbuf)){ //valida o tamanho recebido
 		return -EINVAL;
+	}
+	if(copy_from_user(kbuf,ubuf, count)){//copia dados dos users
+		return -EFAULT;
+	}
+	if(memchr(kbuf, '\0', count))//rejeita terminadores nulos
+	{
+		return -EINVAL;
+	}
+	//char cmd[32];            /* Palavra do comando ("min" ou "max") */
+	//int val = 0;             /* Valor numerico passado junto ao comando */
+	
+	/* Evita entrada vazia ou maior que o buffer (deixando espaco para '\0') */
+	//if (count == 0 || count >= PROC_BUF_MAX)
+	//	return -EINVAL;
 
 	/* Copia com seguranca do espaco de usuario para o espaco de nucleo */
-	if (copy_from_user(kbuf, ubuf, count))
-		return -EFAULT;
+	//if (copy_from_user(kbuf, ubuf, count))
+	//	return -EFAULT;
+	
 
 	/* Fecha a string com '\0' para poder ler com sscanf/strcmp */
 	kbuf[count] = '\0';
 
+	resul = temp_command(kbuf);
+	if(resul<0){
+		return resul;
+	}
 	/* Espera exatamente um comando (texto) seguido de um numero inteiro */
-	if (sscanf(kbuf, "%31s %d", cmd, &val) != 2)
-		return -EINVAL;
+	//if (sscanf(kbuf, "%31s %d", cmd, &val) != 2)
+	//	return -EINVAL;
 
 	/* Valida e atualiza o limite pedido sem deixar min >= max */
+	/*
 	if (strcmp(cmd, "min") == 0) {
 		if (val >= max_temp_c)
 			return -EINVAL;
@@ -100,10 +282,13 @@ static ssize_t temp_proc_write(struct file *file, const char __user *ubuf,
 			return -EINVAL;
 		max_temp_c = val;
 	} else {
-		return -EINVAL; /* Comando desconhecido */
-	}
+	*/
 
+	//	return -EINVAL; /* Comando desconhecido */
+	//}
+	mutex_lock(&sensor_lock);
 	proc_writes++; /* Registra que a escrita foi aceita */
+	mutex_unlock(&sensor_lock);
 	return count;  /* Retorna quantos bytes foram consumidos */
 }
 
@@ -116,6 +301,285 @@ static const struct proc_ops temp_proc_ops = {
 	.proc_write   = temp_proc_write,
 };
 
+/* dev open - abertura do sensor
+	executada quando uma aplicação abrir /dev/temp_sensor
+*/
+static int temp_dev_open(struct inode *inode, struct file *file){
+	int resul; // armanzenara o resultado 
+
+	resul = nonseekable_open(inode, file); //desabilita o reposicionamento do ponteiro
+	if(resul<0){
+		return resul;//em caso de erro, retornara paro o kernel o codigo do erro
+	}
+
+	//regiao critica
+	mutex_lock(&sensor_lock);
+	dev_opens++;
+	mutex_unlock(&sensor_lock);
+
+	/*registrar no log do kernel a abertura*/
+	pr_info("TEMP_SENSOR: dispositivo aberto\n");
+
+	return 0; //retorno de sucesso
+}
+/* release
+	informa o nucleo qnd a ultima ref de arquivo aberto foi liberada
+*/
+static int temp_dev_release(struct inode *inode, struct file *file){
+	//regiao critia
+	mutex_lock(&sensor_lock);
+	dev_releases++;
+	//fim da região critica
+	mutex_unlock(&sensor_lock);
+
+	//registrar o fechamento no log do kernel
+	pr_info("TEMP_SENSOR: dispositivo fechado\n");
+	return 0;
+}
+
+/* read - envia a temperatura atual para esp user*/
+static ssize_t temp_dev_read(struct file *file, char __user *ubuf, size_t count, loff_t *ppos){
+
+	//buffer temporario do kernel
+	char kbuf[READ_BUF_MAX];
+	//quantidade de caracteres
+	int len;
+	int temperatura;
+	ssize_t resul;
+
+	//regiao critica
+	mutex_lock(&sensor_lock);
+	temperatura = current_temp_c;
+	mutex_unlock(&sensor_lock);
+
+
+	//converter a temp em string
+	len = scnprintf(kbuf,sizeof(kbuf), "%d\n", temperatura);
+
+	//copia os dados para o user
+	resul = simple_read_from_buffer(ubuf,count,ppos,kbuf,len);
+	if(resul > 0){
+		mutex_lock(&sensor_lock);
+		dev_reads++;
+		mutex_unlock(&sensor_lock);
+	}
+	return resul;
+}
+
+/* write alterar conf sensor*/
+static ssize_t temp_dev_write(struct file *file, const char __user *ubuf, size_t count, loff_t *ppos){
+	//buffer kernel
+	char kbuf[DEV_BUF_MAX];
+	int resul;
+	//escrita vazio
+	if(count == 0){
+		return 0;
+	}
+	//impedir usuario envie mais dados que o buffer suporta
+	if(count >= sizeof(kbuf)){
+		return -E2BIG;
+	}
+	//copia bytes do espaco user para kernel
+	if(copy_from_user(kbuf, ubuf,count)){
+		return -EFAULT;
+	}
+	//rejeita caracteres nulos
+	if(memchr(kbuf, '\0', count)){
+		return -EINVAL;
+	}
+	//adiciona terminador da string
+	kbuf[count] = '\0';
+
+	//interpreta e executa o comando
+	resul = temp_command(kbuf);
+
+	if(resul<0){
+		return resul;
+	}
+	//regiao critica
+	mutex_lock(&sensor_lock);
+	dev_writes++;
+	mutex_unlock(&sensor_lock);
+
+	return count; //quantidade de bytes consumidos
+
+}
+
+static long temp_dev_ioctl(struct file *file, unsigned int cmd, unsigned long arg){
+	
+	__s32 temperatura;
+	__u64 alertas;
+
+	//ponteiro para espaco do usuario
+	void __user *uarg = (void __user *)arg;
+	
+	switch(cmd){
+		case TEMP_GET_CURRENT:
+			if(!(file->f_mode & FMODE_READ)){ //verifica permissao de leitura
+				return -EBADF;
+			}
+
+			//regiao critica 
+			mutex_lock(&sensor_lock);
+
+			temperatura = current_temp_c;
+			//libera regiao critica
+			mutex_unlock(&sensor_lock);
+
+			//enviar temperatura para espaco do usuario
+			if(copy_to_user(uarg,&temperatura,sizeof(temperatura))){
+				return -EFAULT;
+			}
+			//regiao critica
+			mutex_lock(&sensor_lock);
+			dev_ioctls++;
+			mutex_unlock(&sensor_lock);
+
+			return 0;
+			
+		case TEMP_RESET_STATS:
+			//verifica se o dispositivo foi aberto pra escrita
+			if(!(file->f_mode & FMODE_WRITE)){
+				return -EBADF;
+			}
+			temp_reset_stats();
+			return 0;
+
+		case TEMP_GET_ALERTS:
+			if(!(file->f_mode & FMODE_READ)){ //verifica permissao de leitura
+				return -EBADF;
+			}
+			//sessao critica
+			mutex_lock(&sensor_lock);
+			alertas = alert_count;
+			//fim da sessao critica
+			mutex_unlock(&sensor_lock);
+
+			//enviar para user
+			if(copy_to_user(uarg, &alertas, sizeof(alertas))){
+				return -EFAULT;
+			}
+
+			//regiao critica
+			mutex_lock(&sensor_lock);
+			dev_ioctls++;
+			mutex_unlock(&sensor_lock);
+
+			return 0;
+
+		default:
+			return -ENOTTY;
+	}
+}
+
+
+
+
+/* tabela de operacoes do dispositivo
+	ssocia a syscall as funções do driver
+
+	
+*/
+static const struct file_operations temp_dev_fops= {
+	.owner = THIS_MODULE,
+	.open = temp_dev_open, //funcao de abertura de dispositivo
+	.release = temp_dev_release, //informa liberação 
+	.read = temp_dev_read,
+	.write = temp_dev_write,
+	//operacoes ioctl
+	.unlocked_ioctl = temp_dev_ioctl,
+	#ifdef CONFIG_COMPAT
+		.compat_ioctl = compat_ptr_ioctl,
+	#endif
+
+
+
+};
+
+
+/* temp_device_init 
+	registrar o dispositivo de caracteres 
+	e disponibilizar a interface /dev/temp_sensor
+*/
+static int temp_device_init(void){
+	int resul;
+
+	//reservar a identificação(major e minor)
+	resul = alloc_chrdev_region(&sensor_dev,0,1,DEVICE_NAME);
+	if(resul < 0){ //em caso de erro, log no kernel
+		pr_err("TEMP_SENSOR: falha ao reservar identificacao(major/minor) \n");
+		return resul;
+	}
+
+	//inicializar o dispositvo de caracteres e associa as operações do temp_dev_fops
+	cdev_init(&sensor_cdev,&temp_dev_fops);
+
+	//define o modulo proprietario
+	sensor_cdev.owner = THIS_MODULE;
+
+	//registra o disp. caractere no kernel
+	resul = cdev_add(&sensor_cdev, sensor_dev,1);
+	if(resul<0){
+		pr_err("TEMP_SENSOR: falha no cdev_add \n"); // registra msg de erro no log kernel
+		goto err_region; // direciona a execução para o trecho de liverar a identificação reservada dos major/minor
+	}
+
+
+	//criar classe modelo de dispositivo
+	sensor_class = class_create(CLASS_NAME); // class_create retorna um ponteiro para a estrutura que a representa
+	if(IS_ERR(sensor_class)){
+		resul = PTR_ERR(sensor_class);
+		pr_err("TEMP_SENSOR: falha ao criar classe modelo dispositivo\n");
+		goto err_cdev;
+	}
+
+	//registra o disp na classe
+	sensor_device = device_create(sensor_class, NULL, sensor_dev, NULL, DEVICE_NAME);
+	if(IS_ERR(sensor_device)){
+		resul = PTR_ERR(sensor_device);
+		pr_err("TEMP_SENSOR: falha ao registrar dispositivo\n");
+		goto err_class;
+	}
+
+	//registra info no log kernel
+	pr_info("TEMP_SENSOR: major=%u minor=%u \n", MAJOR(sensor_dev), MINOR(sensor_dev));
+	pr_info("TEMP_SENSOR: /dev/%s criado\n",DEVICE_NAME);
+	
+	return 0;
+
+	//tratamento de erro e liberacao dos recuruso
+	err_class:
+		class_destroy(sensor_class);
+	err_cdev:
+		cdev_del(&sensor_cdev);
+	err_region:
+		unregister_chrdev_region(sensor_dev,1);
+
+	return resul;
+}
+
+/*
+	remoção do dispositivo e liberar os recursos do reegistro
+*/
+static void temp_device_exit(void){
+	//removeer o dispositivo registrado na classe
+	device_destroy(sensor_class, sensor_dev);
+
+	//remover classe
+	class_destroy(sensor_class);
+
+	//remover dispositivo de caracter do kernel
+	cdev_del(&sensor_cdev);
+
+	//liberar iidentificação major e minor
+	unregister_chrdev_region(sensor_dev,1);
+
+	pr_info("TEMP_SENSOR: dispositivo removido \n");
+}
+
+
+
+
 /*
  * temp_sensor_init:
  * Executa quando o modulo e carregado no kernel (insmod temp_sensor.ko).
@@ -123,10 +587,20 @@ static const struct proc_ops temp_proc_ops = {
  */
 static int __init temp_sensor_init(void)
 {
-	proc_entry = proc_create(PROC_NAME, 0666, NULL, &temp_proc_ops);
+	int resul;
+	proc_entry = proc_create(PROC_NAME, 0644, NULL, &temp_proc_ops);
 	if (!proc_entry) {
 		pr_err("temp_sensor: falha ao criar /proc/%s\n", PROC_NAME);
 		return -ENOMEM;
+	}
+
+	//registrar interface /dev
+	resul = temp_device_init();
+	//se falhar
+	if(resul < 0){
+		proc_remove(proc_entry);
+		proc_entry = NULL;
+		return resul;
 	}
 
 	pr_info("temp_sensor: modulo carregado e /proc/%s criado\n", PROC_NAME);
@@ -140,6 +614,9 @@ static int __init temp_sensor_init(void)
  */
 static void __exit temp_sensor_exit(void)
 {
+	//remover dev
+	temp_device_exit();
+
 	if (proc_entry) {
 		proc_remove(proc_entry);
 		proc_entry = NULL;
