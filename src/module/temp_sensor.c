@@ -19,19 +19,18 @@
 #include <linux/seq_file.h>  /* API seq_file para montar a saida de texto ao ler /proc/temp_sensor */
 #include <linux/string.h>    /* Funcoes de string do kernel, como strcmp() */
 #include <linux/uaccess.h>   /* copy_from_user() para copiar dados do espaco de usuario para o kernel */
+#include <linux/fs.h>       /* Operações de arquivos e dispositivos */
+#include <linux/cdev.h>     /* Registro de dispositivo de caracteres*/
+#include <linux/device.h>   /* Classes e dispositivos no modelo */
+#include <linux/err.h>      /* Ponteiros de erros*/
+#include <linux/ioctl.h>    /* Macros de comando ioctl*/
+#include <linux/mutex.h>    /* Exclusão mutua em contexto de processo*/
+#include <linux/compat.h>   /* Compatibilidade com processo de 32 bits*/
+#include <linux/workqueue.h>  /* Trabalhos assincronos e atrasados*/
+#include <linux/jiffies.h>  /* Conversão de tempo em  jiffies*/
+#include <linux/random.h> /* Geracao de numeros aleatorios*/
 
-#include <linux/fs.h>       /* funcoes para manipular arquivos no kernel */
-#include <linux/cdev.h>     /* funcoes para registrar dispositivos de caracteres no kernel*/
-#include <linux/device.h>   /* criar classes de dispositivos e registrar */
-#include <linux/err.h>      /* tratar erros de ponteiros*/
-#include <linux/ioctl.h>
-#include <linux/mutex.h>
-#include <linux/compat.h>
-#include <linux/workqueue.h>  /* agendamento de trabalhos*/
-#include <linux/jiffies.h>  /* converter intervalos de tempo*/
-#include <linux/random.h> /* geracao de numeros aleatorios*/
-
-//comandos ioctl
+// compartilha comando ioctl
 #include "temp_sensor_ioctl.h"
 
 
@@ -39,23 +38,23 @@
 #define DEVICE_NAME "temp_sensor" /* Nomeando dispositivo que será disponibilizado em /dev/*/
 #define CLASS_NAME "temp_sensor" /* Nomeando a classe que o dispositivo pertence*/
 #define PROC_BUF_MAX 128         /* Tamanho maximo do buffer usado para ler comandos enviados pelo usuario */
-#define DEV_BUF_MAX 128
-#define READ_BUF_MAX 32
+#define DEV_BUF_MAX 128          /* Capacidade do buffer de escrita do dispositivo*/
+#define READ_BUF_MAX 32         /* Capacidade do buffer textual de leitura*/
 
-#define SENSOR_TEMP_MIN (-50)
-#define SENSOR_TEMP_MAX 150         
-#define DEFAULT_INTERVAL_MS 5000 //5s   
-#define MIN_INTERVAL_MS 100     //100ms
-#define MAX_INTERVAL_MS 60000   //60s
-#define GENERATED_TEMP_MIN 0    //min 0 grau
-#define GENERATED_TEMP_MAX 60 //max 60 grau
+#define SENSOR_TEMP_MIN (-50)   // Menor temperatura aceita pelo driver (CELSIUS)
+#define SENSOR_TEMP_MAX 150       // Maior temperatura aceita pelo driver      
+#define DEFAULT_INTERVAL_MS 5000 // Intervalo inicial de 5s
+#define MIN_INTERVAL_MS 100     // Menor intervalo 
+#define MAX_INTERVAL_MS 60000   // Maior intervalo
+#define GENERATED_TEMP_MIN 0    // Menor temperatura produzida automaticamente
+#define GENERATED_TEMP_MAX 60 // Maior temperatura produzida automaticamente
 
 
 /* Metadados do modulo exigidos/usados pelo kernel */
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("Maria e Equipe - UTFPR");
 MODULE_DESCRIPTION("Modulo de kernel para sensor virtual de temperatura");
-MODULE_VERSION("0.1");
+MODULE_VERSION("1.0");
 
 /* Ponteiro para a entrada criada em /proc/temp_sensor */
 static struct proc_dir_entry *proc_entry;
@@ -68,7 +67,7 @@ static unsigned long proc_reads = 0;    /* Quantas vezes /proc/temp_sensor foi l
 static unsigned long proc_writes = 0;   /* Quantas vezes /proc/temp_sensor recebeu escrita valida */
 static unsigned long alert_count = 0;   /* Contador de alertas (preparado para etapas seguintes) */
 
-//estatisticas do uso do dispositivo
+//Estatisticas do uso do dispositivo
 static unsigned long dev_opens = 0;
 static unsigned long dev_releases = 0;
 static unsigned long dev_reads = 0; 
@@ -81,90 +80,103 @@ static struct class *sensor_class; /* ponteiro para classe do dispositivo*/
 static struct device *sensor_device; /* ponteiro para representacao do dispositivo*/
 
 //mutex pra proteger o estado do sensor
-static DEFINE_MUTEX(sensor_lock);
-static unsigned int interval_ms = DEFAULT_INTERVAL_MS; //intervalo de coleta
-static struct delayed_work sensor_work; //estrutura da coleta periodica
-static bool collect_enabled = false; //controla a coleta
+static DEFINE_MUTEX(sensor_lock); // Protege estado, configurações e contadores
+static unsigned int interval_ms = DEFAULT_INTERVAL_MS; // Intervalo de coleta
+static struct delayed_work sensor_work; // Estrutura da coleta periodica
+static bool collect_enabled = false; // Impede reagendar durante execução
 
 
 /*
-    altera o limite min do sensor
-        garantir que o min seja menor que o max
+   Altera o limite inferior. 
+   Retorna -ERANGE se fora da faixa e -EINVAL se não for menor que o limite inferior
+   **função chamadora deve possuir mutex
 */
 static int temp_set_min(int novo){
     int resul = 0;
 
+    //verifica se o valor esta fora da faixa permitida
     if(novo < SENSOR_TEMP_MIN || novo > SENSOR_TEMP_MAX){
-        return -ERANGE;
+        return -ERANGE; //valor fora da faixa aceita
     }
 
-    // Mutex controlado pela funcao chamadora
+    //Impede que o limite inferior seja igual ou maior que o superior
     if(novo >= max_temp_c){
-        resul = -EINVAL;
+        resul = -EINVAL; //argumento invalido
     }else{
-        min_temp_c = novo;
-        pr_info("TEMP_SENSOR: novo min %d\n", min_temp_c);
+        min_temp_c = novo; //atualiza limite inferior
+        pr_info("TEMP_SENSOR: novo min %d\n", min_temp_c); //registra no log do kernel
     }
 
     return resul;
 }
-/*alterar limite maximo*/
+/*
+    Altera limite superior. Exige que o valor seja maior que o limite inferior e dentro da faixa suportada
+    **função chamadora deve possuir mutex
+*/
 static int temp_set_max(int novo){
     int resul = 0;
 
+    //verifica se o valor esta fora da faixa permitida
     if(novo < SENSOR_TEMP_MIN || novo > SENSOR_TEMP_MAX){
-        return -ERANGE;
+        return -ERANGE; //valor fora da faixa aceita
     }
 
-    // Mutex controlado pela funcao chamadora
+    // Impede que o limite superior seja igual ou menor que o inferior
     if(novo <= min_temp_c){
-        resul = -EINVAL;
+        resul = -EINVAL; //argumento invalido
     }else{
-        max_temp_c = novo;
-        pr_info("TEMP_SENSOR: novo max %d\n", max_temp_c);
+        max_temp_c = novo; //atualiza limite superior validade
+        pr_info("TEMP_SENSOR: novo max %d\n", max_temp_c); //registra no log do kernel
     }
 
     return resul;
 }
 
-/* Parte Leo - altera a temperatura simulada */
+/* 
+    Atualiza a temperatura, manual ou automatica.
+    Valores fora do limite incrementa o contador de alerta
+
+    **função chamadora deve possuir mutex
+*/
 static int temp_set_current(int novo){
 
-    // Valida a temperatura recebida
+    // Valida a temperatura, verificando se esta dentro da faixa
     if(novo < SENSOR_TEMP_MIN || novo > SENSOR_TEMP_MAX){
-        return -ERANGE;
+        return -ERANGE; // valor fora da faixa suportada
     }
 
-    // Mutex controlado pela funcao chamadora
-    // Atualiza a temperatura atual
+    // substitui a temperatura compartilhada pelo valor validado
     current_temp_c = novo;
 
     // Verifica se a temperatura esta fora dos limites
     if(current_temp_c < min_temp_c ||
        current_temp_c > max_temp_c){
 
-        alert_count++;
+        alert_count++; // conta atualizações fora do limites
 
         pr_warn("TEMP_SENSOR: temperatura fora dos limites: %d\n",
-                current_temp_c);
+                current_temp_c); // registra alerta de temperatura fora do limite
     }
 
     return 0;
 }
 
+/* Gera temperatura entre GENERATED_TEMP_MAX e  GENERATED_TEMP_MIN, inclusive*/
 static int temp_generate(void){
         //retorna um numero aleatorio sem sinal de 32bits
     return GENERATED_TEMP_MIN + (int)get_random_u32_below(GENERATED_TEMP_MAX - GENERATED_TEMP_MIN + 1);
 }
 
+
+/* Gera temperatura e agenda proxima execução*/
 static void temp_collect_work(struct work_struct *work){
     int nova_temperatura;
 
     //regiao critica
     mutex_lock(&sensor_lock);
-    //verifica se a coleta ta habilitada
+    //verifica se a coleta ta desabilitada, se tiver sai sem reagendar proxima coleta
     if(!collect_enabled){
-        mutex_unlock(&sensor_lock);
+        mutex_unlock(&sensor_lock); // libera o mutex pra permitir acesso por outras tarefas
         return;
     }
     //gera nova temperatura
@@ -198,7 +210,7 @@ static int temp_set_interval(__u32 novo){
     não altera a temperatura, nem limites
 */
 static void temp_reset_stats(void){
-    //inicio da regiao critica
+    //Inicio da regiao critica
     mutex_lock(&sensor_lock);
     //zerar os contadores proc
     proc_reads = 0;
@@ -206,44 +218,43 @@ static void temp_reset_stats(void){
     //sensor
     alert_count = 0;
 
-    //zerar estatisticas do dispositivo
+    //Zerar estatisticas do dispositivo
     dev_opens = 0;
     dev_releases = 0;
     dev_reads = 0;
     dev_writes = 0;
     dev_ioctls = 0;
 
-    //fim da regiao critica
+    //Fim da regiao critica
     mutex_unlock(&sensor_lock);
 
 }
 
-/* interpreta comando
-ex.:    min 4   ou max 55
-
+/*  
+    Interpreta comandos textuais: min, max, temp e interval
 */
 static int temp_command(char *kbuf){
-    char *cmd, *cvalor;
-    int valor, resul;
+    char *cmd, *cvalor; //Ponteiros para comando e argumento dentro do buffer
+    int valor, resul; //Valor convertido para inteiro e resultado da conversao
 
-    //remove espaços do inicio e fim
-kbuf = strim(kbuf);
-    //pega primiera palavra
+    //Remove espaços do inicio e fim
+    kbuf = strim(kbuf);
+    //Separa a primeira palabra por espaco ou tab (kbuf apontara para o restante)
     cmd = strsep(&kbuf, " \t");
 
-    //verifica se tem argumento
+    //Verifica se tem argumento valido
     if(!cmd || !kbuf){
-        return -EINVAL;
+        return -EINVAL; //Rejeita argumento  ou comando invalido
     }
-    //remove espaços do arg
-    cvalor = strim(kbuf);
-    //converte o arg para inteiro
-    resul = kstrtoint(cvalor,10,&valor);
 
-    if(resul < 0){
+    cvalor = strim(kbuf);//Remove espaços das extremidades do argumento
+    
+    resul = kstrtoint(cvalor,10,&valor);//Converte o texto decimal em inteiro
+
+    if(resul < 0){ // Verifica se a operação foi bem sucedida
         return resul;
     }
-    //identifica comando
+    //Identifica comando textual e delega para respectiva função
     if(strcmp(cmd, "min") == 0){
         return temp_set_min(valor);
     }else if(strcmp(cmd, "max") == 0){
@@ -251,13 +262,13 @@ kbuf = strim(kbuf);
     }else if(strcmp(cmd, "temp") == 0){
         return temp_set_current(valor);
     }else if(strcmp(cmd, "interval") == 0){
-        if(valor < 0){
-            return -ERANGE;
+        if(valor < 0){ //Rejeita valores negativos
+            return -ERANGE; // Valor fora da faixa
         }
         return temp_set_interval((__u32)valor);
     }
 
-    //comando desconhecido
+    //Rejeita comando inválido
     return -EINVAL;
 
 }
@@ -736,7 +747,7 @@ static int __init temp_sensor_init(void)
     schedule_delayed_work(&sensor_work, msecs_to_jiffies(interval_ms));
     mutex_unlock(&sensor_lock);
 
-    pr_info("temp_sensor: modulo carregado \n", PROC_NAME);
+    pr_info("temp_sensor: modulo carregado \n");
     return 0;
 }
 
