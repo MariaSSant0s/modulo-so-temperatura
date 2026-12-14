@@ -1,96 +1,47 @@
-TESTES DO SENSOR VIRTUAL DE TEMPERATURA
+RESULTADOS DOS TESTES - SENSOR VIRTUAL DE TEMPERATURA
 
-Teste 1 - Leitura do sensor
-temperatura_atual_c: 25
-limite_min_c: 10
-limite_max_c: 50
-leituras_proc: 107
-escritas_proc: 105
-total_alertas: 1
-abertura_dev: 208
-liberacoes_dev: 209
-leituras_dev: 100
-escritas_dev: 103
-consultas_ioctl: 2
-PASSOU: Resultado esperado confirmado.
+Ambiente: Debian 13, em máquina virtual (VirtualBox).
+Script: tests/test_sensor.sh
 
-Teste 2 - Escrita de limites validos
-PASSOU: Resultado esperado confirmado.
+Este arquivo é um resumo da execução realizada pelo grupo,
+reconstituído a partir da tabela de testes e da captura do resultado
+final da seção 4.10 do relatório acadêmico (dezembro de 2026).
+Não corresponde ao log integral original do terminal.
 
-Teste 3 - Entradas invalidas
-PASSOU: Resultado esperado confirmado.
-
-Teste 4 - Leituras concorrentes
-Leituras antes: 112 | depois: 213
-PASSOU: Resultado esperado confirmado.
-
-Teste 5 - Escritas concorrentes
-PASSOU: Resultado esperado confirmado.
-
-Teste 6 - Leituras e escritas simultaneas
-PASSOU: Resultado esperado confirmado.
-
-Teste 7 - Leitura pela interface /dev
-PASSOU: Resultado esperado confirmado.
-
-Teste 8 - Escrita pela interface /dev
-PASSOU: Resultado esperado confirmado.
-
-Teste 9 - Temperatura simulada
-PASSOU: Resultado esperado confirmado.
-
-Teste 10 - Geracao e contabilizacao de alertas
-PASSOU: Resultado esperado confirmado.
-
-Teste 11 - Temperaturas invalidas
-PASSOU: Resultado esperado confirmado.
-
-Teste 12 - Consulta de temperatura via ioctl
-PASSOU: Resultado esperado confirmado.
-
-Teste 13 - Consulta de alertas via ioctl
-PASSOU: Resultado esperado confirmado.
-
-Teste 14 - Reset de estatisticas via ioctl
-PASSOU: Resultado esperado confirmado.
-
-Teste 15 - Concorrencia entre /proc e /dev
-PASSOU: Resultado esperado confirmado.
-
-Teste 16 - Funcionamento do cliente em C
-PASSOU: Resultado esperado confirmado.
-
-Teste 17 - Remocao dos recursos e recarregamento do modulo
-Descarregando o modulo com rmmod (sem forcar)...
-OK: /proc/temp_sensor removido (esperado: ausente).
-OK: /dev/temp_sensor removido (esperado: ausente).
-OK: /sys/module/temp_sensor removido (esperado: ausente).
-OK: /sys/class/temp_sensor removido (esperado: ausente).
-OK: Registro do dispositivo removido de /proc/devices.
-Recarregando o modulo com insmod...
-OK: /proc/temp_sensor recriado.
-OK: /sys/module/temp_sensor recriado.
-OK: /sys/class/temp_sensor recriado.
-OK: /dev/temp_sensor recriado como dispositivo de caracteres.
-OK: Registro do dispositivo recriado em /proc/devices.
-OK: temperatura_atual_c | esperado: 25 | obtido: 25
-OK: limite_min_c | esperado: 10 | obtido: 10
-OK: limite_max_c | esperado: 45 | obtido: 45
-OK: leituras_proc | esperado: 1 | obtido: 1
-OK: escritas_proc | esperado: 0 | obtido: 0
-OK: total_alertas | esperado: 0 | obtido: 0
-OK: abertura_dev | esperado: 0 | obtido: 0
-OK: liberacoes_dev | esperado: 0 | obtido: 0
-OK: leituras_dev | esperado: 0 | obtido: 0
-OK: escritas_dev | esperado: 0 | obtido: 0
-OK: consultas_ioctl | esperado: 0 | obtido: 0
-OK: Leitura pelo /dev apos recarregamento: 25 C.
-PASSOU: Resultado esperado confirmado.
+TESTES AVALIADOS
+01 - Leitura do sensor: APROVADO
+02 - Escrita de limites validos: APROVADO
+03 - Entradas invalidas: APROVADO
+04 - Leituras concorrentes: APROVADO
+05 - Escritas concorrentes: APROVADO
+06 - Leituras e escritas simultaneas: APROVADO
+07 - Leitura pela interface /dev: APROVADO
+08 - Escrita pela interface /dev: APROVADO
+09 - Temperatura simulada: APROVADO
+10 - Geracao e contabilizacao de alertas: APROVADO
+11 - Temperaturas invalidas: APROVADO
+12 - Consulta de temperatura via ioctl: APROVADO
+13 - Consulta de alertas via ioctl: APROVADO
+14 - Reset de estatisticas via ioctl: APROVADO
+15 - Concorrencia entre /proc e /dev: APROVADO
+16 - Funcionamento do cliente em C: APROVADO
+17 - IOCTL de configuracao e consulta do intervalo: APROVADO
+18 - Intervalo pelas interfaces e valores de fronteira: APROVADO
+19 - Intervalos invalidos e preservacao do estado: APROVADO
+20 - Coleta automatica e reagendamento: APROVADO
+21 - Geracao periodica de alertas: APROVADO
+22 - Cliente e reset durante coleta automatica: APROVADO
+23 - Remocao dos recursos e recarregamento do modulo: APROVADO
 
 ====================================
 RESULTADO FINAL
 ====================================
-Total de testes: 17
-Testes aprovados: 17
+Total de testes: 23
+Testes aprovados: 23
 Total de falhas: 0
-Nenhuma falha detectada nos testes avaliados!
+Taxa de aprovação: 100%
+
+Evidência: seção 4.10 do relatório, captura do resultado final.
+Na execução registrada, o teste de recarregamento também confirmou
+a restauração da temperatura inicial (25 °C), dos limites (10 °C e
+45 °C) e do intervalo padrão (5000 ms).
