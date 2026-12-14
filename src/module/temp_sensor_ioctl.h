@@ -9,6 +9,8 @@
 #define TEMP_GET_CURRENT _IOR(TEMP_MAGIC, 1, __s32) // consultar temp atual]
 #define TEMP_RESET_STATS _IO(TEMP_MAGIC,2) //zerar estatisticas
 #define TEMP_GET_ALERTS _IOR(TEMP_MAGIC,3, __u64) // consultar quantidade de alertas
+#define TEMP_SET_INTERVAL _IOW(TEMP_MAGIC,4, __u32)//configura intervalo de coleta
+#define TEMP_GET_INTERVAL _IOR(TEMP_MAGIC, 5, __u32)//consulta intervalo de coleta
 
 #endif
 

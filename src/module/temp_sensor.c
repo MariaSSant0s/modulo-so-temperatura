@@ -27,6 +27,9 @@
 #include <linux/ioctl.h>
 #include <linux/mutex.h>
 #include <linux/compat.h>
+#include <linux/workqueue.h>  /* agendamento de trabalhos*/
+#include <linux/jiffies.h>  /* converter intervalos de tempo*/
+#include <linux/random.h> /* geracao de numeros aleatorios*/
 
 //comandos ioctl
 #include "temp_sensor_ioctl.h"
@@ -40,7 +43,12 @@
 #define READ_BUF_MAX 32
 
 #define SENSOR_TEMP_MIN (-50)
-#define SENSOR_TEMP_MAX 150
+#define SENSOR_TEMP_MAX 150         
+#define DEFAULT_INTERVAL_MS 5000 //5s   
+#define MIN_INTERVAL_MS 100     //100ms
+#define MAX_INTERVAL_MS 60000   //60s
+#define GENERATED_TEMP_MIN 0    //min 0 grau
+#define GENERATED_TEMP_MAX 60 //max 60 grau
 
 
 /* Metadados do modulo exigidos/usados pelo kernel */
@@ -74,6 +82,9 @@ static struct device *sensor_device; /* ponteiro para representacao do dispositi
 
 //mutex pra proteger o estado do sensor
 static DEFINE_MUTEX(sensor_lock);
+static unsigned int interval_ms = DEFAULT_INTERVAL_MS; //intervalo de coleta
+static struct delayed_work sensor_work; //estrutura da coleta periodica
+static bool collect_enabled = false; //controla a coleta
 
 
 /*
@@ -141,6 +152,48 @@ static int temp_set_current(int novo){
     return 0;
 }
 
+static int temp_generate(void){
+        //retorna um numero aleatorio sem sinal de 32bits
+    return GENERATED_TEMP_MIN + (int)get_random_u32_below(GENERATED_TEMP_MAX - GENERATED_TEMP_MIN + 1);
+}
+
+static void temp_collect_work(struct work_struct *work){
+    int nova_temperatura;
+
+    //regiao critica
+    mutex_lock(&sensor_lock);
+    //verifica se a coleta ta habilitada
+    if(!collect_enabled){
+        mutex_unlock(&sensor_lock);
+        return;
+    }
+    //gera nova temperatura
+    nova_temperatura = temp_generate();
+    //atualiza temperatura e verifica alerta
+    temp_set_current(nova_temperatura);
+    //agenda proxima coleta
+    schedule_delayed_work(&sensor_work, msecs_to_jiffies(interval_ms));
+
+    //fim regiao critica
+    mutex_unlock(&sensor_lock);
+}
+
+/*altera o intervalo de coleta*/
+static int temp_set_interval(__u32 novo){
+    //valida intervalo
+    if(novo < MIN_INTERVAL_MS || novo > MAX_INTERVAL_MS){
+        return -ERANGE;
+    }
+    //atualiza o intervalo
+    interval_ms = novo;
+    //reagenda colete caso esteja habilita
+    if(collect_enabled){
+        mod_delayed_work(system_wq, &sensor_work, msecs_to_jiffies(interval_ms));
+    }
+    pr_info("TEMP_SENSOR: novo intervalo configurado: %u ms\n", interval_ms);
+    return 0;
+}
+
 /* IOCTL - zerar estatisticas do sensor
     não altera a temperatura, nem limites
 */
@@ -197,6 +250,11 @@ kbuf = strim(kbuf);
         return temp_set_max(valor);
     }else if(strcmp(cmd, "temp") == 0){
         return temp_set_current(valor);
+    }else if(strcmp(cmd, "interval") == 0){
+        if(valor < 0){
+            return -ERANGE;
+        }
+        return temp_set_interval((__u32)valor);
     }
 
     //comando desconhecido
@@ -221,6 +279,7 @@ static int temp_proc_show(struct seq_file *m, void *v)
     seq_printf(m, "leituras_proc: %lu\n", proc_reads);
     seq_printf(m, "escritas_proc: %lu\n", proc_writes);
     seq_printf(m, "total_alertas: %lu\n", alert_count);
+    seq_printf(m, "intervalo_coleta_ms: %u\n", interval_ms);
     seq_printf(m, "abertura_dev: %lu\n", dev_opens);
     seq_printf(m, "liberacoes_dev: %lu\n", dev_releases);
     seq_printf(m, "leituras_dev: %lu\n", dev_reads);
@@ -414,8 +473,10 @@ return count; //quantidade de bytes consumidos
 }
 
 static long temp_dev_ioctl(struct file *file, unsigned int cmd, unsigned long arg){
-__s32 temperatura;
-__u64 alertas;
+    __s32 temperatura;
+    __u64 alertas;
+    __u32 intervalo;
+    int resul;
 
     //ponteiro para espaco do usuario
     void __user *uarg = (void __user *)arg;
@@ -462,6 +523,50 @@ __u64 alertas;
 
             //enviar para user
             if(copy_to_user(uarg, &alertas, sizeof(alertas))){
+                return -EFAULT;
+            }
+
+            //regiao critica
+            mutex_lock(&sensor_lock);
+            dev_ioctls++;
+            mutex_unlock(&sensor_lock);
+
+            return 0;
+        
+        case TEMP_SET_INTERVAL:
+            //verifica permissao de escrita
+            if(!(file->f_mode & FMODE_WRITE)){
+                return -EBADF;
+            }
+            //recebe intervalo do user
+            if(copy_from_user(&intervalo, uarg, sizeof(intervalo))){
+                return -EFAULT;
+            }
+            //regiao critica
+            mutex_lock(&sensor_lock);
+
+            resul = temp_set_interval(intervalo);
+            if(resul == 0){
+                dev_ioctls++;
+            }
+
+            mutex_unlock(&sensor_lock);
+
+            return resul;
+        
+        case TEMP_GET_INTERVAL:
+            //verifica permissao de leitura
+            if(!(file->f_mode & FMODE_READ)){
+                return -EBADF;
+            }
+
+            //secao critica
+            mutex_lock(&sensor_lock);
+            intervalo = interval_ms;
+            mutex_unlock(&sensor_lock);
+
+            //envia o intervalo para user
+            if(copy_to_user(uarg, &intervalo, sizeof(intervalo))){
                 return -EFAULT;
             }
 
@@ -605,6 +710,10 @@ static void temp_device_exit(void){
 static int __init temp_sensor_init(void)
 {
     int resul;
+
+    //iniciar o trabalho periodico
+    INIT_DELAYED_WORK(&sensor_work, temp_collect_work);
+
     // Parte Leo - permite leitura e escrita no proc por usuarios comuns
     proc_entry = proc_create(PROC_NAME, 0666, NULL, &temp_proc_ops);
     if (!proc_entry) {
@@ -620,8 +729,14 @@ static int __init temp_sensor_init(void)
         proc_entry = NULL;
         return resul;
     }
+    //regiao critica
+    mutex_lock(&sensor_lock);
+    //iniciar a coleta periodica
+    collect_enabled = true;
+    schedule_delayed_work(&sensor_work, msecs_to_jiffies(interval_ms));
+    mutex_unlock(&sensor_lock);
 
-    pr_info("temp_sensor: modulo carregado e /proc/%s criado\n", PROC_NAME);
+    pr_info("temp_sensor: modulo carregado \n", PROC_NAME);
     return 0;
 }
 
@@ -632,6 +747,14 @@ static int __init temp_sensor_init(void)
  */
 static void __exit temp_sensor_exit(void)
 {
+
+    //regiao critica
+    mutex_lock(&sensor_lock);
+    collect_enabled = false;
+    mutex_unlock(&sensor_lock);
+    // cancela a periodicidade
+    cancel_delayed_work_sync(&sensor_work);
+
     //remover dev
     temp_device_exit();
 

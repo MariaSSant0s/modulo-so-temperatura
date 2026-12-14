@@ -57,6 +57,8 @@ static void consultar_ioctl(unsigned long comando)
 {
     __s32 temperatura;
     __u64 alertas;
+    __u32 intervalo;
+
     int fd = open(DEVICE, comando == TEMP_RESET_STATS ? O_WRONLY : O_RDONLY);
     if (fd < 0) { perror("open /dev"); return; }
     if (comando == TEMP_GET_CURRENT) {
@@ -68,6 +70,12 @@ static void consultar_ioctl(unsigned long comando)
     } else if (comando == TEMP_RESET_STATS) {
         if (ioctl(fd, comando) < 0) perror("ioctl reset");
         else puts("Estatisticas zeradas. O fechamento do dispositivo pode incrementar liberacoes_dev.");
+    } else if(comando == TEMP_GET_INTERVAL){
+        if(ioctl(fd, comando, &intervalo) < 0){
+            perror("ioctl intervalo");
+        }else{
+            printf("Intervalo de coleta: %u ms\n",(unsigned int)intervalo);
+        }
     }
     close(fd);
 }
@@ -90,12 +98,42 @@ static void estatisticas(void)
     close(fd);
 }
 
+static void configurar_intervalo(void){
+    int valor, fd, r;
+    __u32 intervalo;
+
+    //solicita intervalo
+    r = ler_inteiro("informa intervalo em milissegundos:",&valor);
+    //valida entrada
+    if(r != 1 || valor < 0){
+        puts("Intervalo invalido");
+        return;
+    }
+
+    intervalo = (__u32)valor;
+    //abre dispositvo para escrita
+    fd = open(DEVICE, O_WRONLY);
+
+    if(fd < 0){
+        perror("open /dev");
+        return;
+    }
+
+    //envia novo intervalo
+    if(ioctl(fd, TEMP_SET_INTERVAL, &intervalo) < 0){
+        perror("erro ao configurar intervalo");
+    }else{
+        printf("intervalo configurado: %u ms \n",(unsigned int)intervalo);
+    }
+    close(fd);
+}
+
 int main(void)
 {
     int opcao, r;
     for (;;) {
         puts("\n====================================\n   SENSOR VIRTUAL DE TEMPERATURA\n====================================");
-        puts("1. Consultar temperatura atual\n2. Alterar temperatura simulada\n3. Alterar limite minimo\n4. Alterar limite maximo\n5. Consultar total de alertas\n6. Exibir estatisticas completas\n7. Zerar estatisticas\n0. Sair");
+        puts("1. Consultar temperatura atual\n2. Alterar temperatura simulada\n3. Alterar limite minimo\n4. Alterar limite maximo\n5. Consultar total de alertas\n6. Exibir estatisticas completas\n7. Zerar estatisticas\n8. Configurar intervalo de coleta\n9. Consultar intervalo de coleta\n0. Sair");
         r = ler_inteiro("Escolha uma opcao: ", &opcao);
         if (r < 0) break;
         if (!r) { puts("Opcao invalida."); continue; }
@@ -107,6 +145,8 @@ int main(void)
         case 5: consultar_ioctl(TEMP_GET_ALERTS); break;
         case 6: estatisticas(); break;
         case 7: consultar_ioctl(TEMP_RESET_STATS); break;
+        case 8: configurar_intervalo(); break;
+        case 9: consultar_ioctl(TEMP_GET_INTERVAL); break;
         case 0: return EXIT_SUCCESS;
         default: puts("Opcao invalida.");
         }
