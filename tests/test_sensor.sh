@@ -2,7 +2,9 @@
 
 # Parte Leo - Testes automatizados do sensor virtual de temperatura
 # Executar na VM Debian, com o modulo carregado e o cliente compilado.
-# Os testes alteram a temperatura, os limites e as estatisticas do sensor.
+# Os testes alteram temperatura, limites, intervalo e estatisticas.
+# Nao execute outros clientes durante a bateria. A coleta continua ativa.
+# Os testes manuais usam intervalo de 60000 ms, reagendado antes de cada teste.
 # O teste final descarrega e recarrega o modulo; execute apenas na VM de testes.
 export LC_ALL=C
 PROC=/proc/temp_sensor
@@ -27,7 +29,11 @@ campo() { awk -v chave="$2:" '$1 == chave {print $2}' <<< "$1"; }
 delta() {
     local a b
     a=$(campo "$1" "$3"); b=$(campo "$2" "$3")
-    [[ $a =~ ^[0-9]+$ && $b =~ ^[0-9]+$ ]] && (( b - a == $4 ))
+    if [[ ! $a =~ ^[0-9]+$ || ! $b =~ ^[0-9]+$ ]]; then
+        echo "ERRO: contador $3 ausente ou invalido"; return 1
+    fi
+    echo "$3 | antes: $a | depois: $b | delta esperado: $4 | obtido: $((b-a))"
+    (( b - a == $4 ))
 }
 # Envia comandos completos para uma das interfaces.
 enviar() { printf '%s\n' "$2" > "$1"; }
@@ -45,7 +51,21 @@ aguardar() {
 executar() {
     local numero=$1 descricao=$2 funcao=$3
     printf '\nTeste %s - %s\n' "$numero" "$descricao"
-    if "$funcao"; then
+    local inicio=$SECONDS resultado=0
+    # Adia a proxima coleta antes de cada teste deterministico, sem desliga-la.
+    if (( numero <= 16 )); then
+        if ! enviar "$PROC" 'interval 60000'; then
+            echo 'ERRO: Nao foi possivel reagendar a coleta.'
+            falhas=$((falhas + 1)); return
+        fi
+    fi
+    "$funcao" || resultado=1
+    # Se o teste demorou demais, nao podemos garantir temperatura estavel.
+    if (( numero <= 16 && SECONDS - inicio >= 55 )); then
+        echo 'ERRO: Janela de estabilidade excedida; repita em VM menos ocupada.'
+        resultado=1
+    fi
+    if (( resultado == 0 )); then
         echo 'PASSOU: Resultado esperado confirmado.'
         aprovados=$((aprovados + 1))
     else
@@ -56,7 +76,7 @@ executar() {
 
 # Prepara limites validos independentemente do estado anterior.
 # Primeiro amplia a faixa para permitir qualquer limite de teste.
-enviar "$PROC" 'max 150' && enviar "$PROC" 'min -50' &&
+enviar "$PROC" 'interval 60000' && enviar "$PROC" 'max 150' && enviar "$PROC" 'min -50' &&
 enviar "$PROC" 'max 50' && enviar "$PROC" 'min 10' &&
 enviar "$PROC" 'temp 25' || { echo 'ERRO: Preparacao do sensor falhou.'; exit 1; }
 
@@ -189,7 +209,7 @@ teste15() {
 teste16() {
     local antes depois saida
     antes=$(cat "$PROC") || return 1
-    saida=$(cliente 3 15 4 50 2 60 1 5 2 200 3 80 4 5 2 abc 9 6 0) || return 1
+    saida=$(cliente 3 15 4 50 2 60 1 5 2 200 3 80 4 5 2 abc 99 6 0) || return 1
     depois=$(cat "$PROC") || return 1
     grep -Fq 'Temperatura atual: 60 C' <<< "$saida" &&
     grep -Fq 'Entrada invalida ou encerrada.' <<< "$saida" &&
@@ -200,9 +220,132 @@ teste16() {
     delta "$antes" "$depois" total_alertas 1 && delta "$antes" "$depois" escritas_dev 3 && delta "$antes" "$depois" consultas_ioctl 2
 }
 
+# Compara valores e registra evidencia no terminal.
+igual() {
+    echo "$1 | esperado: $2 | obtido: ${3:-ausente}"
+    [[ $2 == "$3" ]]
+}
+
+# TEMP_SET_INTERVAL e TEMP_GET_INTERVAL pelo cliente (opcoes 8 e 9).
+teste17() {
+    local antes depois saida
+    antes=$(cat "$PROC") && saida=$(cliente 8 1000 9 0) && depois=$(cat "$PROC") || return 1
+    echo "$saida" | grep -E 'intervalo configurado:|Intervalo de coleta:'
+    grep -Fq 'intervalo configurado: 1000 ms' <<< "$saida" &&
+    grep -Eq 'Intervalo de coleta: 1000 ms$' <<< "$saida" &&
+    igual intervalo_coleta_ms 1000 "$(campo "$depois" intervalo_coleta_ms)" &&
+    delta "$antes" "$depois" consultas_ioctl 2
+}
+
+# Configuracao textual nas duas interfaces e valores de fronteira.
+teste18() {
+    local antes depois estado saida
+    antes=$(cat "$PROC") || return 1
+    enviar "$PROC" 'interval 100' && estado=$(cat "$PROC") &&
+    igual 'intervalo minimo /proc' 100 "$(campo "$estado" intervalo_coleta_ms)" || return 1
+    enviar "$DEV" 'interval 60000' && depois=$(cat "$PROC") &&
+    igual 'intervalo maximo /dev' 60000 "$(campo "$depois" intervalo_coleta_ms)" &&
+    delta "$antes" "$depois" escritas_proc 1 && delta "$antes" "$depois" escritas_dev 1 || return 1
+    # Fronteiras tambem aceitas pelo ioctl de configuracao.
+    saida=$(cliente 8 100 9 8 60000 9 0) || return 1
+    grep -Fq 'intervalo configurado: 100 ms' <<< "$saida" &&
+    grep -Eq 'Intervalo de coleta: 100 ms$' <<< "$saida" &&
+    grep -Fq 'intervalo configurado: 60000 ms' <<< "$saida" &&
+    grep -Eq 'Intervalo de coleta: 60000 ms$' <<< "$saida"
+}
+
+# Intervalos invalidos: rejeicao e preservacao do intervalo e contadores.
+teste19() {
+    local antes depois saida interface comando
+    enviar "$PROC" 'interval 60000' && antes=$(cat "$PROC") || return 1
+    for interface in "$PROC" "$DEV"; do
+        for comando in 'interval 0' 'interval 99' 'interval 60001' 'interval -1' 'interval abc' 'interval'; do
+            rejeitar "$interface" "$comando" || { echo "ERRO: $interface aceitou $comando"; return 1; }
+            echo "OK: $interface rejeitou $comando"
+        done
+    done
+    saida=$(cliente 8 0 8 99 8 60001 8 -1 8 abc 9 0) && depois=$(cat "$PROC") || return 1
+    echo "$saida" | grep -E 'erro ao configurar intervalo|Intervalo invalido|Intervalo de coleta:'
+    igual 'rejeicoes pelo driver' 3 "$(grep -Fc 'erro ao configurar intervalo' <<< "$saida")" &&
+    igual 'rejeicoes pelo cliente' 2 "$(grep -Fc 'Intervalo invalido' <<< "$saida")" &&
+    grep -Eq 'Intervalo de coleta: 60000 ms$' <<< "$saida" &&
+    igual intervalo_coleta_ms 60000 "$(campo "$depois" intervalo_coleta_ms)" &&
+    delta "$antes" "$depois" escritas_proc 0 && delta "$antes" "$depois" escritas_dev 0 &&
+    delta "$antes" "$depois" consultas_ioctl 1
+}
+
+# A sentinela -50 nunca e produzida pelo gerador automatico (0..60).
+# Assim nao dependemos da sorte de duas amostras aleatorias serem diferentes.
+aguardar_coleta() {
+    local i estado valor
+    for ((i=0;i<50;i++)); do
+        estado=$(cat "$PROC") || return 1
+        valor=$(campo "$estado" temperatura_atual_c)
+        if [[ $valor =~ ^[0-9]+$ ]] && (( valor <= 60 )); then
+            echo "OK: coleta automatica observada: $valor C (faixa esperada: 0..60 C)"
+            return 0
+        fi
+        [[ $valor == -50 ]] || { echo "ERRO: temperatura inesperada: $valor"; return 1; }
+        sleep 0.1
+    done
+    echo 'ERRO: coleta automatica nao observada no prazo.'; return 1
+}
+
+# Reagenda a coleta: intervalo longo preserva sentinela; curto gera amostra.
+teste20() {
+    local estado
+    enviar "$PROC" 'interval 60000' && enviar "$PROC" 'temp -50' || return 1
+    sleep 1
+    estado=$(cat "$PROC") || return 1
+    igual 'temperatura antes da coleta' -50 "$(campo "$estado" temperatura_atual_c)" || return 1
+    enviar "$PROC" 'interval 200' && aguardar_coleta || return 1
+    # Verifica uma segunda coleta, sem depender de amostras aleatorias diferentes.
+    enviar "$DEV" 'temp -50' && aguardar_coleta
+}
+
+# O contador de alertas deve crescer automaticamente: toda amostra 0..60
+# fica fora dos limites -50..-1. Nenhuma escrita manual ocorre durante a espera.
+teste21() {
+    local antes depois a b i
+    enviar "$PROC" 'interval 60000' && enviar "$PROC" 'min -50' &&
+    enviar "$PROC" 'max -1' && enviar "$PROC" 'interval 200' && antes=$(cat "$PROC") || return 1
+    a=$(campo "$antes" total_alertas)
+    [[ $a =~ ^[0-9]+$ ]] || return 1
+    for ((i=0;i<50;i++)); do
+        sleep 0.1
+        depois=$(cat "$PROC") || return 1
+        b=$(campo "$depois" total_alertas)
+        [[ $b =~ ^[0-9]+$ ]] || return 1
+        (( b-a >= 2 )) && break
+    done
+    echo "Alertas automaticos | esperado: pelo menos 2 | obtido: $((b-a))"
+    (( b-a >= 2 )) && delta "$antes" "$depois" escritas_proc 0 && delta "$antes" "$depois" escritas_dev 0
+}
+
+# Com limites abrangendo todas as temperaturas automaticas, nao ha alertas.
+# Verifica o cliente enquanto a coleta esta ativa e o reset preserva intervalo.
+teste22() {
+    local antes depois saida valor
+    enviar "$PROC" 'interval 60000' && enviar "$PROC" 'max 150' &&
+    enviar "$PROC" 'min -50' && enviar "$PROC" 'temp -50' &&
+    enviar "$PROC" 'interval 200' && antes=$(cat "$PROC") && aguardar_coleta || return 1
+    saida=$(cliente 1 5 9 0) && depois=$(cat "$PROC") || return 1
+    echo "$saida" | grep -E 'Temperatura atual:|Total de alertas:|Intervalo de coleta:'
+    valor=$(sed -n 's/.*Temperatura atual: \([0-9][0-9]*\) C$/\1/p' <<< "$saida")
+    [[ $valor =~ ^[0-9]+$ ]] && (( valor <= 60 )) &&
+    grep -Eq 'Intervalo de coleta: 200 ms$' <<< "$saida" &&
+    grep -Eq "Total de alertas: $(campo "$antes" total_alertas)$" <<< "$saida" &&
+    delta "$antes" "$depois" total_alertas 0 && delta "$antes" "$depois" consultas_ioctl 3 || return 1
+    saida=$(cliente 7 9 0) && depois=$(cat "$PROC") || return 1
+    grep -Fq 'Estatisticas zeradas.' <<< "$saida" &&
+    grep -Eq 'Intervalo de coleta: 200 ms$' <<< "$saida" &&
+    igual 'intervalo apos reset' 200 "$(campo "$depois" intervalo_coleta_ms)" &&
+    igual 'alertas apos reset' 0 "$(campo "$depois" total_alertas)"
+}
+
 # Teste de finalizacao: verifica a remocao dos recursos e a reinicializacao.
 # Executado por ultimo porque descarregar o modulo apaga o estado do sensor.
-teste17() {
+teste23() {
     local ko="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/../src/module/temp_sensor.ko"
     local sysmod=/sys/module/temp_sensor
     local classe=/sys/class/temp_sensor
@@ -251,10 +394,12 @@ teste17() {
         echo "ERRO: Falha ao recarregar. Tente: sudo insmod '$ko'"
         return 1
     fi
-    for ((i=0;i<50;i++)); do
+    for ((i=0;i<30;i++)); do
         [[ -c $DEV ]] && break
         sleep 0.1
     done
+    # Captura o estado inicial antes da primeira coleta (intervalo padrao 5 s).
+    estado=$(cat "$PROC") || return 1
     for chave in "$PROC" "$sysmod" "$classe"; do
         if [[ -e $chave ]]; then
             echo "OK: $chave recriado."
@@ -277,12 +422,12 @@ teste17() {
     fi
 
     # A primeira leitura de /proc incrementa apenas leituras_proc.
-    estado=$(cat "$PROC") || return 1
-    for chave in temperatura_atual_c limite_min_c limite_max_c leituras_proc escritas_proc total_alertas abertura_dev liberacoes_dev leituras_dev escritas_dev consultas_ioctl; do
+    for chave in temperatura_atual_c limite_min_c limite_max_c intervalo_coleta_ms leituras_proc escritas_proc total_alertas abertura_dev liberacoes_dev leituras_dev escritas_dev consultas_ioctl; do
         case "$chave" in
             temperatura_atual_c) esperado=25 ;;
             limite_min_c) esperado=10 ;;
             limite_max_c) esperado=45 ;;
+            intervalo_coleta_ms) esperado=5000 ;;
             leituras_proc) esperado=1 ;;
             *) esperado=0 ;;
         esac
@@ -294,9 +439,10 @@ teste17() {
             erro=1
         fi
     done
-    # Confirma que o dispositivo recriado pode ser utilizado novamente.
-    if [[ $(timeout 10 cat "$DEV") == 25 ]]; then
-        echo 'OK: Leitura pelo /dev apos recarregamento: 25 C.'
+    # Confirma leitura valida mesmo se a coleta ja tiver ocorrido.
+    obtido=$(timeout 10 cat "$DEV") || return 1
+    if [[ $obtido =~ ^[0-9]+$ ]] && (( obtido <= 60 )); then
+        echo "OK: Leitura pelo /dev apos recarregamento: $obtido C."
     else
         echo 'ERRO: Leitura pelo /dev apos recarregamento falhou.'
         erro=1
@@ -321,11 +467,17 @@ executar 13 'Consulta de alertas via ioctl' teste13
 executar 14 'Reset de estatisticas via ioctl' teste14
 executar 15 'Concorrencia entre /proc e /dev' teste15
 executar 16 'Funcionamento do cliente em C' teste16
-executar 17 'Remocao dos recursos e recarregamento do modulo' teste17
+executar 17 'IOCTL de configuracao e consulta do intervalo' teste17
+executar 18 'Intervalo pelas interfaces e valores de fronteira' teste18
+executar 19 'Intervalos invalidos e preservacao do estado' teste19
+executar 20 'Coleta automatica e reagendamento' teste20
+executar 21 'Geracao periodica de alertas' teste21
+executar 22 'Cliente e reset durante coleta automatica' teste22
+executar 23 'Remocao dos recursos e recarregamento do modulo' teste23
 
 # Resultado final dos testes.
 printf '\n====================================\nRESULTADO FINAL\n====================================\n'
-echo 'Total de testes: 17'
+echo 'Total de testes: 23'
 echo "Testes aprovados: $aprovados"
 echo "Total de falhas: $falhas"
 if [[ $falhas -eq 0 ]]; then
